@@ -10,7 +10,6 @@ import socket
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import uuid
@@ -179,7 +178,17 @@ def send_file(sock, path, size, buffer):
     sent = 0
     started = last = time.monotonic()
     interactive = sys.stderr.isatty()
+    prefix = "\r" if interactive else ""
+
+    def show_progress(percent, now, end):
+        elapsed = now - started
+        speed = sent / MIB / elapsed if elapsed else 0.0
+        print(f"{prefix}{path.name}  {percent:3d}%  {speed:7.1f} MiB/s",
+              end=end, file=sys.stderr, flush=True)
+
     with path.open("rb") as src:
+        if interactive and size:
+            show_progress(0, started, end="")
         while sent < size:
             if hasattr(os, "sendfile"):
                 count = sock.sendfile(src, offset=sent, count=min(size - sent, 8 * MIB))
@@ -190,12 +199,10 @@ def send_file(sock, path, size, buffer):
                 raise EOFError(f"源文件在发送途中缩短了  {path}")
             sent += count
             now = time.monotonic()
-            if interactive and now - last >= 0.5:
-                print(f"\r{path.name}  {sent / size:.0%}  {sent / MIB / (now - started):.1f} MiB/s",
-                      end="", file=sys.stderr, flush=True)
+            if interactive and sent < size and now - last >= 0.5:
+                show_progress(sent * 100 // size, now, end="")
                 last = now
-    if last != started:
-        print(file=sys.stderr)
+    show_progress(100, time.monotonic(), end="\n")
 
 
 def send(root, host, port):
@@ -235,22 +242,24 @@ def safe_component(name):
     return True
 
 
-def publish(staged, dest):
-    # Windows rename already fails on collision. On POSIX reserve the name
-    # exclusively before renaming so another transfer cannot be overwritten.
-    if os.name == "nt":
-        staged.rename(dest)
-        return
-    directory = staged.is_dir()
-    if directory:
-        dest.mkdir()
-    else:
-        dest.touch(exist_ok=False)
+def receive_file(reader, path, size, buffer):
+    incomplete = None
     try:
-        staged.replace(dest)
-    except OSError:
-        (dest.rmdir if directory else dest.unlink)()
-        raise
+        with path.open("xb") as dst:
+            incomplete = os.fstat(dst.fileno())
+            while size:
+                count = reader.readinto(buffer[:min(size, len(buffer))])
+                if not count:
+                    raise EOFError("文件未收完，对方已断开")
+                dst.write(buffer[:count])
+                size -= count
+        incomplete = None
+    finally:
+        if incomplete is not None:
+            # The visible file may have been moved or replaced during reception.
+            with suppress(FileNotFoundError):
+                if os.path.samestat(incomplete, path.lstat()):
+                    path.unlink()
 
 
 def receive_one(sock, output):
@@ -263,32 +272,30 @@ def receive_one(sock, output):
         dest = output / name
         if os.path.lexists(dest):
             raise FileExistsError(f"目标已存在  {dest.name}")
-        with tempfile.TemporaryDirectory(prefix=".localtransport-", dir=output) as temp:
-            stage = Path(temp)
-            write_message(sock, {"ok": True})
-            while True:
-                entry = read_message(reader)
-                if entry.get("done") is True:
-                    break
-                rel = entry.get("path")
-                parts = rel.split("/") if isinstance(rel, str) else []
-                if not parts or parts[0] != name or not all(map(safe_component, parts)):
-                    raise ValueError("无效的相对路径")
-                path = stage.joinpath(*parts)
-                size = entry["size"]
-                if size is None:
-                    path.mkdir()
-                elif type(size) is int and size >= 0:
-                    with path.open("xb") as dst:
-                        while size:
-                            count = reader.readinto(buffer[:min(size, len(buffer))])
-                            if not count:
-                                raise EOFError("文件未收完，对方已断开")
-                            dst.write(buffer[:count])
-                            size -= count
-                else:
-                    raise ValueError("无效的文件长度")
-            publish(stage / name, dest)
+        write_message(sock, {"ok": True})
+        entry = read_message(reader)
+        if entry.get("path") != name:
+            raise ValueError("首项应为顶层文件或目录")
+        while True:
+            rel = entry.get("path")
+            parts = rel.split("/") if isinstance(rel, str) else []
+            if not parts or parts[0] != name or not all(map(safe_component, parts)):
+                raise ValueError("无效的相对路径")
+            path = output.joinpath(*parts)
+            if path.parent.resolve(strict=True) != path.parent:
+                raise ValueError("接收路径包含目录链接")
+            size = entry["size"]
+            if size is None:
+                path.mkdir()
+            elif type(size) is int and size >= 0:
+                receive_file(reader, path, size, buffer)
+                if path != dest:
+                    print(f"已收完  {path}", flush=True)
+            else:
+                raise ValueError("无效的文件长度")
+            entry = read_message(reader)
+            if entry.get("done") is True:
+                break
         write_message(sock, {"ok": True})
         print(f"已收到  {dest}", flush=True)
 
